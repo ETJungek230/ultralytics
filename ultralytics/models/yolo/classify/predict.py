@@ -60,18 +60,11 @@ class ClassificationPredictor(BasePredictor):
         transforms = getattr(self.model.model, "transforms", None)  # missing on YAML-built and legacy checkpoints
         size = getattr(transforms.transforms[0], "size", self.imgsz) if transforms is not None else None
         size = (size, size) if isinstance(size, int) else size
-        if hasattr(self.model.model, "yaml"):
-            self.ch = self.model.model.yaml.get("channels", 3)
-        if self.ch == 3:
-            self.transforms = (
-                transforms
-                if size is not None and tuple(size) == tuple(self.imgsz) and self.model.format == "pt"
-                else classify_transforms(self.imgsz)
-            )
-        else:
-            self.transforms = classify_transforms(self.imgsz, mean=[0] * self.ch, std=[1] * self.ch)
-
-
+        self.transforms = (
+            transforms
+            if size is not None and tuple(size) == tuple(self.imgsz) and self.model.format == "pt"
+            else classify_transforms(self.imgsz)
+        )
         tfl = getattr(self.transforms, "transforms", ())
         split = (
             type(self.transforms) is T.Compose
@@ -88,14 +81,7 @@ class ClassificationPredictor(BasePredictor):
     def preprocess(self, img):
         """Convert input images to model-compatible tensor format with appropriate normalization."""
         if self.device_transform is None and not isinstance(img, torch.Tensor):
-            if self.ch == 3:
-                img = torch.stack(
-                    [self.transforms(Image.fromarray(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))) for im in img], dim=0
-                )
-            else:
-                img = torch.stack(
-                    [self.transforms(Image.fromarray(im.reshape(im.shape[:2]))) for im in img], dim=0
-                )
+            img = torch.stack([self.transforms(Image.fromarray(cv2.cvtColor(x, cv2.COLOR_BGR2RGB))) for x in img], 0)
             img = img.to(self.model.device)
             return img.half() if self.model.fp16 else img.float()
         is_tensor = isinstance(img, torch.Tensor)
