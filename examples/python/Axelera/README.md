@@ -1,5 +1,7 @@
 # Ultralytics YOLO on Axelera Voyager SDK
 
+<img alt="Python" src="https://img.shields.io/badge/Python-3.8+-3776AB.svg?logo=python&logoColor=white"> <a href="https://docs.ultralytics.com" target="_blank"><img alt="Ultralytics Docs" src="https://img.shields.io/badge/Ultralytics-Docs-042AFF.svg?logo=ultralytics&logoColor=white"></a> <img alt="Axelera" src="https://img.shields.io/badge/Axelera-Voyager%20SDK-0A2540.svg">
+
 This document explains how to build and run complete Ultralytics YOLO inference
 pipelines on Axelera Metis devices using the Axelera runtime.
 
@@ -61,7 +63,7 @@ typed objects, so the tracking path adds `op.ax_pose()` and yields `TrackedObjec
 ### Install
 
 If you followed the
-[Axelera integration guide](../../docs/en/integrations/axelera.md), `axelera-rt`
+[Axelera integration guide](../../../docs/en/integrations/axelera.md), `axelera-rt`
 is already installed — running `yolo predict` or `yolo val` with an Axelera
 model auto-installs the runtime dependencies. If you need to install manually:
 
@@ -149,7 +151,7 @@ python yolo11-seg.py --model yolo11n-seg.axm --source video.mp4 --no-display    
 | `--model`      | _required_          | all       | Path to compiled `.axm` model                                                                                                                                    |
 | `--source`     | `0` (pose)          | all       | Image path, video path, or webcam index. _Required_ for `yolo11-seg.py`.                                                                                         |
 | `--conf`       | `0.25`              | pose, seg | Confidence threshold                                                                                                                                             |
-| `--iou`        | `0.45`              | seg       | NMS IoU threshold                                                                                                                                                |
+| `--iou`        | `0.5`               | seg       | NMS IoU threshold                                                                                                                                                |
 | `--tracker`    | `tracktrack`        | pose      | Tracking algorithm: `bytetrack`, `oc-sort`, `sort`, `tracktrack`, `none`                                                                                         |
 | `--no-display` | _off_               | all       | Disable the GUI window (headless mode)                                                                                                                           |
 | `--output`     | `output.mp4` (pose) | pose, seg | Output video path. Pose: written in headless mode (`--no-display`). Seg: off by default; renders via the display app, so cannot be combined with `--no-display`. |

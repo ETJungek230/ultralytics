@@ -29,6 +29,7 @@ Usage - formats:
                      yolo26n_hailo_model        # Hailo
                      yolo26n_ascend_model       # Huawei Ascend
                      yolo26n_xilinx_model       # AMD Xilinx
+                     yolo26n_stedgeai.onnx      # ST Edge AI
 """
 
 from __future__ import annotations
@@ -52,7 +53,6 @@ from ultralytics.utils.torch_utils import (
     attempt_compile,
     autocast,
     get_torch_device_backend,
-    select_device,
     smart_inference_mode,
     torch_distributed_zero_first,
     unwrap_model,
@@ -143,6 +143,8 @@ class BaseValidator:
         (self.save_dir / "labels" if self.args.save_txt else self.save_dir).mkdir(parents=True, exist_ok=True)
         if self.args.conf is None:
             self.args.conf = 0.01 if self.args.task == "obb" else 0.001  # reduce OBB val memory usage
+        if self.args.iou is None:
+            self.args.iou = 0.7  # highest mAP; predict defaults to 0.5
         self.args.imgsz = check_imgsz(self.args.imgsz, max_dim=1)
 
         self.plots = {}
@@ -156,6 +158,7 @@ class BaseValidator:
 
     def merge_tiles(self, preds: list | torch.Tensor, batch: dict, pending: dict):
         """Restore completed sources using existing task scaling, then evaluate their original targets."""
+        from ultralytics.engine.results import Masks
         from ultralytics.utils import ops
 
         dataset = self.dataloader.dataset
@@ -203,6 +206,8 @@ class BaseValidator:
                 self.args.single_cls or self.args.agnostic_nms,
                 self.args.max_det,
             )
+            if "masks" in output:  # metrics read the dense stack
+                output["masks"] = Masks(output["masks"], full_batch["img"].shape[2:]).data
             if "bboxes" in output:
                 output = [output]
             elif "depth" in output:
@@ -252,7 +257,7 @@ class BaseValidator:
             model = AutoBackend(
                 model=model or self.args.model,
                 # DDP ranks reuse the device assigned in trainer._setup_ddp()
-                device=select_device(self.args.device)
+                device=self.args.device
                 if RANK == -1
                 else torch.device(device_type, get_torch_device_backend(device_type).current_device()),
                 dnn=self.args.dnn,

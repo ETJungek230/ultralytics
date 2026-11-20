@@ -28,6 +28,7 @@ Hailo                   | `hailo`                   | yolo26n_hailo_model/
 Huawei Ascend           | `ascend`                  | yolo26n_ascend_model/
 AMD Xilinx              | `xilinx`                  | yolo26n_xilinx_model/
 NXP                     | `nxp`                     | yolo26n_nxp.tflite
+ST Edge AI              | `stedgeai`                | yolo26n_stedgeai.onnx
 
 Requirements:
     $ pip install "ultralytics[export]"
@@ -66,6 +67,7 @@ Inference:
                          yolo26n_hailo_model        # Hailo
                          yolo26n_ascend_model       # Huawei Ascend
                          yolo26n_xilinx_model       # AMD Xilinx
+                         yolo26n_stedgeai.onnx      # ST Edge AI
 """
 
 from __future__ import annotations
@@ -92,6 +94,7 @@ from ultralytics.nn.autobackend import AutoBackend, check_class_names, default_c
 from ultralytics.nn.modules import (
     OBB,
     OBB26,
+    SPPF,
     Attention,
     C2f,
     Classify,
@@ -113,6 +116,7 @@ from ultralytics.utils import (
     LOGGER,
     MACOS,
     MACOS_VERSION,
+    PREDICT_IOU,
     QNN_HTP_TARGETS,
     RKNN_CHIPS,
     SETTINGS,
@@ -129,6 +133,7 @@ from ultralytics.utils.checks import (
     IS_PYTHON_MINIMUM_3_10,
     IS_PYTHON_MINIMUM_3_13,
     ONNXRUNTIME_BUILDS,
+    ONNXRUNTIME_CUDA,
     check_data_portable,
     check_imgsz,
     check_python,
@@ -227,9 +232,9 @@ def export_formats():
         ],
         ["LiteRT", "litert", ".tflite", True, False, ["batch", "quantize", "data", "fraction"], "litert"],
         ["NXP", "nxp", "_nxp.tflite", False, False, ["quantize", "data", "fraction"], "isolated-nxp"],
-        ["PaddlePaddle", "paddle", "_paddle_model", True, True, ["batch"], "base"],
+        ["PaddlePaddle", "paddle", "_paddle_model", True, True, ["batch"], "paddle"],
         ["MNN", "mnn", ".mnn", True, True, ["batch", "dynamic", "quantize", "opset", "simplify", "nms"], "mnn"],
-        ["NCNN", "ncnn", "_ncnn_model", True, True, ["batch", "quantize"], "ncnn"],
+        ["NCNN", "ncnn", "_ncnn_model", True, True, ["quantize"], "ncnn"],
         ["IMX", "imx", "_imx_model", True, True, ["data", "quantize", "fraction", "nms"], "isolated-imx"],
         [
             "RKNN",
@@ -240,7 +245,15 @@ def export_formats():
             ["batch", "name", "quantize", "opset", "simplify", "data", "fraction"],
             "isolated-rknn",
         ],
-        ["ExecuTorch", "executorch", "_executorch_model", True, False, ["batch"], "executorch"],
+        [
+            "ExecuTorch",
+            "executorch",
+            "_executorch_model",
+            True,
+            False,
+            ["batch", "quantize", "data", "fraction"],
+            "executorch",
+        ],
         [
             "Axelera AI",
             "axelera",
@@ -295,6 +308,15 @@ def export_formats():
             ["name", "quantize", "data", "fraction", "opset", "simplify"],
             "isolated-xilinx",
         ],
+        [
+            "ST Edge AI",
+            "stedgeai",
+            "_stedgeai.onnx",
+            True,
+            False,
+            ["quantize", "data", "fraction", "opset", "simplify"],
+            "base",
+        ],
     ]
     return dict(zip(["Format", "Argument", "Suffix", "CPU", "GPU", "Arguments", "Env"], zip(*x)))
 
@@ -343,6 +365,15 @@ EXPORT_ENVS = {
         "indexes": [],
         "env": {},
         "smoke": ["yolo export format=mnn model=yolo26n.pt imgsz=32"],
+    },
+    "paddle": {
+        "python": "3.13",  # PaddlePaddle wheels stop at cp313
+        "extras": ["export-base"],
+        "torch": None,
+        "requirements": ["paddlepaddle>=3.0.0,<3.3.0", "x2paddle", "six"],
+        "indexes": [],
+        "env": {},
+        "smoke": ["yolo export format=paddle model=yolo26n.pt imgsz=32"],
     },
     "ncnn": {
         "python": "3.14",
@@ -474,6 +505,8 @@ INT8_FORMATS = frozenset(
         "deepx",
         "hailo",
         "xilinx",
+        "executorch",
+        "stedgeai",
     }
 )
 W8A16_FORMATS = frozenset({"coreml", "litert", "qnn"})  # INT8 weights + 16-bit activations (FP16; INT16 on LiteRT)
@@ -598,6 +631,7 @@ class Exporter:
         export_hailo: Export model to Hailo HEF format.
         export_ascend: Export model to Huawei Ascend format.
         export_xilinx: Export model to AMD Xilinx Vitis AI format.
+        export_stedgeai: Export model to ST Edge AI ONNX format.
 
     Examples:
         Export a YOLO26 model to TorchScript format
@@ -621,6 +655,8 @@ class Exporter:
             _callbacks (dict, optional): Dictionary of callback functions.
         """
         self.args = get_cfg(cfg, overrides)
+        if self.args.iou is None:
+            self.args.iou = PREDICT_IOU  # export-time NMS serves predict
         self.callbacks = _callbacks or callbacks.get_default_callbacks()
         callbacks.add_integration_callbacks(self)
 
@@ -680,7 +716,9 @@ class Exporter:
             LOGGER.warning("Exporting on CPU while CUDA is available, setting device=0 for faster export on GPU.")
             self.args.device = "0"  # update device to "0"
         self.device = select_device(
-            "cpu" if self.args.device is None or fmt in {"executorch", "litert", "nxp"} else self.args.device
+            "cpu"
+            if self.args.device is None or fmt in {"coreai", "executorch", "litert", "nxp", "openvino"}
+            else self.args.device
         )
 
         # Argument compatibility checks
@@ -759,7 +797,7 @@ class Exporter:
                 fmt == "axelera" and self.args.nms is None and getattr(head, "one2one_cv2", None) is not None
             )
         if getattr(model, "end2end", False):
-            if fmt in {"rknn", "ncnn", "executorch", "paddle", "imx", "edgetpu", "qnn", "nxp"}:
+            if fmt in {"rknn", "ncnn", "executorch", "paddle", "imx", "edgetpu", "qnn", "nxp", "stedgeai"}:
                 # Disable the end2end branch for formats without top-k support
                 model.end2end = False
                 LOGGER.warning("This export format does not support end2end models, disabling the end2end branch.")
@@ -904,6 +942,12 @@ class Exporter:
             )
         # INT8 zeroes the pixel-space boxes decoded inside YOLO-NAS; tf_wrapper only normalizes Ultralytics heads
         assert fmt != "edgetpu" or head is not model, "Edge TPU export is not supported for YOLO-NAS models."
+        if fmt == "stedgeai":
+            # tf_wrapper normalizes only Ultralytics YOLO heads; rotated boxes only survive uniform (square) scaling
+            assert head is not model and not isinstance(head, RTDETRDecoder), (
+                "ST Edge AI export is not supported for YOLO-NAS and RT-DETR models."
+            )
+            assert model.task != "obb" or self.imgsz[0] == self.imgsz[1], "ST Edge AI OBB export requires square imgsz."
         self.qat = is_qat(model)  # quantization-aware trained model: ranges are baked in, calibration is a no-op
         if self.qat:
             assert fmt in {"onnx", "engine"}, (
@@ -952,11 +996,17 @@ class Exporter:
             from ultralytics.utils.export.tensorflow import tf_wrapper
 
             model = tf_wrapper(model)
+        if fmt == "stedgeai":
+            from ultralytics.utils.export.stedgeai import stedgeai_wrapper
+
+            model = stedgeai_wrapper(model)
         if fmt == "executorch":
             from ultralytics.utils.export.executorch import executorch_wrapper
 
             model = executorch_wrapper(model)
         for m in model.modules():
+            if isinstance(m, SPPF):
+                m.export = True
             if isinstance(m, Attention) and fmt == "coreml" and self.args.format != "mlmodel":
                 m.format = fmt
             if isinstance(m, (Classify, SemanticSegment, Depth)):
@@ -1032,6 +1082,8 @@ class Exporter:
             "channels": model.yaml.get("channels", 3),
             "end2end": getattr(model, "end2end", False),
         }  # model metadata
+        if getattr(model, "colors", None):
+            self.metadata["colors"] = model.colors  # class colors, see `ultralytics.utils.plotting.Colors`
         if self.dla is not None:
             self.metadata["dla"] = self.dla  # make sure `AutoBackend` uses correct dla device if it has one
         if model.task == "pose":
@@ -1153,11 +1205,13 @@ class Exporter:
     def export_onnx(self, prefix=colorstr("ONNX:")):  # noqa: B008
         """Export YOLO model to ONNX format."""
         requirements = ["onnx>=1.16.1,<1.19.0" if self.args.format == "rknn" else "onnx>=1.12.0,<2.0.0"]
-        if self.args.simplify or (self.args.format == "onnx" and self.args.quantize == 8 and not self.qat):
+        if self.args.simplify or (
+            self.args.format in {"onnx", "stedgeai"} and self.args.quantize == 8 and not self.qat
+        ):
             # Pass onnxruntime variants as interchangeable candidates so AutoUpdate keeps an installed build
             # (e.g. onnxruntime-qnn for QNN export) instead of reinstalling stable onnxruntime and breaking its ABI.
             # ROCm gets stock onnxruntime, the base the MIGraphX EP plugin installs onto at inference.
-            ort = "onnxruntime-gpu[cuda]" if "cuda" in self.device.type and not rocm_is_available() else "onnxruntime"
+            ort = ONNXRUNTIME_CUDA if "cuda" in self.device.type and not rocm_is_available() else "onnxruntime"
             requirements += [(ort, *ONNXRUNTIME_BUILDS)]
         if self.args.simplify:
             requirements += ["onnxslim>=0.1.82"]
@@ -1305,6 +1359,7 @@ class Exporter:
             quantize=self.args.quantize,
             calibration_dataset=calibration_dataset,
             int8_detect=isinstance(getattr(self.model, "model", [None])[-1], (Detect, RTDETRDecoder)),
+            device=self.args.device,
             prefix=prefix,
         )
 
@@ -1332,7 +1387,8 @@ class Exporter:
     def export_litert(self, prefix=colorstr("LiteRT:")):  # noqa: B008
         """Export YOLO model to LiteRT format using litert_torch with optional INT8 quantization.
 
-        Supports ``quantize=8`` (static INT8, int8 weights + int8 activations, requires calibration ``data``),
+        Supports ``quantize=8`` (static INT8, int8 weights + int8 activations, FP32 head outputs on Detect and Classify
+        models, requires calibration ``data``),
         ``quantize='w8a16'`` (static, int8 weights + int16 activations, requires calibration ``data``) and
         ``quantize='w8a32'`` (dynamic/weight-only INT8, int8 weights + FP32 activations, no calibration needed).
         """
@@ -1554,7 +1610,7 @@ class Exporter:
 
     @try_export
     def export_executorch(self, prefix=colorstr("ExecuTorch:")):  # noqa: B008
-        """Export YOLO model to ExecuTorch *.pte format."""
+        """Export YOLO model to ExecuTorch *.pte format, with optional static INT8 (requires calibration ``data``)."""
         assert TORCH_2_9, f"ExecuTorch requires torch>=2.9.0 but torch=={TORCH_VERSION} is installed"
         from ultralytics.utils.export.executorch import torch2executorch
 
@@ -1564,6 +1620,7 @@ class Exporter:
             output_dir=str(self.file).replace(self.file.suffix, "_executorch_model/"),
             metadata=self.metadata,
             prefix=prefix,
+            calibration_dataset=self.get_int8_calibration_dataloader(prefix) if self.args.quantize == 8 else None,
         )
 
     @try_export
@@ -1723,13 +1780,26 @@ class Exporter:
 
         self.args.opset = self.args.opset or 17  # opset validated by AMD for YOLO on Vitis AI
         return onnx2xilinx(
+            dataset=self.get_int8_calibration_dataloader(prefix),  # validate data before writing ONNX
             onnx_file=self.export_onnx(),
             output_dir=self.file.parent / f"{self.file.stem}_xilinx_model",
-            dataset=self.get_int8_calibration_dataloader(prefix),
             transform_fn=self._transform_fn,
             name=self.args.name,
             prefix=prefix,
         )
+
+    @try_export
+    def export_stedgeai(self, prefix=colorstr("ST Edge AI:")):  # noqa: B008
+        """Export YOLO model to float ONNX for ST Edge AI Core, or whole-graph QDQ INT8 ONNX with quantize=8."""
+        int8 = self.args.quantize == 8
+        self.file = self.file.with_name(f"{self.file.stem}{'_int8' if int8 else ''}_stedgeai.onnx")
+        f = self.export_onnx()
+        if int8:  # quantize in place so no float intermediate is left behind
+            from ultralytics.utils.export.onnx import onnx_int8_quantize
+
+            calibration = self.get_int8_calibration_dataloader(prefix)
+            onnx_int8_quantize(f, f, calibration, self._transform_fn, prefix=prefix, whole_graph=True)
+        return f
 
     @try_export
     def export_hailo(self, prefix=colorstr("Hailo:")):  # noqa: B008

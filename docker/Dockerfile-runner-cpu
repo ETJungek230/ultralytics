@@ -5,8 +5,8 @@
 
 # Start FROM Ultralytics CPU image
 FROM ultralytics/ultralytics:latest-cpu
-COPY --from=node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
-COPY --from=node:24-bookworm-slim /usr/local/lib/node_modules/npm/ /usr/local/lib/node_modules/npm/
+COPY --from=node:24-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:24-slim /usr/local/lib/node_modules/npm/ /usr/local/lib/node_modules/npm/
 
 # Set additional environment variables for runner (no "v" on the version)
 ARG RUNNER_VERSION=2.338.0
@@ -32,7 +32,9 @@ RUN FILENAME=actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz && \
     # libglib2.0-0: libglib and libgthread for GUI opencv-python (import cv2 fails without) \
     libglib2.0-0 \
     # tesseract-ocr-eng: English data for PyMuPDF's built-in Tesseract OCR of scanned PDFs (no text without) \
-    tesseract-ocr-eng && \
+    tesseract-ocr-eng \
+    # zstd: without it actions/cache falls back to gzip and mismatches caches saved or restored by zstd runners (e.g. gpu-latest) \
+    zstd && \
     # Chromium's system libraries and fonts for Playwright page screenshots (Chromium fails to launch without) \
     npx --yes playwright-core install-deps chromium && \
     apt-get clean && \

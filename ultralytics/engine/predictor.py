@@ -38,6 +38,7 @@ Usage - formats:
                          yolo26n_hailo_model        # Hailo
                          yolo26n_ascend_model       # Huawei Ascend
                          yolo26n_xilinx_model       # AMD Xilinx
+                         yolo26n_stedgeai.onnx      # ST Edge AI
 """
 
 from __future__ import annotations
@@ -59,10 +60,10 @@ from ultralytics.data import load_inference_source
 from ultralytics.data.augment import LetterBox
 from ultralytics.data.loaders import LoadImagesAndVideos
 from ultralytics.nn.autobackend import AutoBackend
-from ultralytics.utils import DEFAULT_CFG, LOGGER, MACOS, WINDOWS, callbacks, colorstr, ops
+from ultralytics.utils import DEFAULT_CFG, LOGGER, MACOS, PREDICT_IOU, WINDOWS, callbacks, colorstr, ops
 from ultralytics.utils.checks import check_imgsz, check_imshow
 from ultralytics.utils.plotting import class_activation_map
-from ultralytics.utils.torch_utils import attempt_compile, select_device, smart_inference_mode
+from ultralytics.utils.torch_utils import attempt_compile, smart_inference_mode
 
 STREAM_WARNING = """
 Inference results will accumulate in RAM unless `stream=True` is passed, which can cause out-of-memory errors for large
@@ -119,6 +120,7 @@ class BasePredictor:
         txt_path (Path): Path to save text results.
         _lock (threading.Lock): Lock for thread-safe inference.
         scale_fill (bool): Whether pre_transform stretches images to imgsz instead of letterboxing them.
+        default_iou (float): NMS IoU threshold used when the `iou` argument is unset.
 
     Methods:
         preprocess: Prepare input image before inference.
@@ -136,6 +138,7 @@ class BasePredictor:
     """
 
     scale_fill = False
+    default_iou = PREDICT_IOU
 
     def __init__(
         self,
@@ -154,6 +157,8 @@ class BasePredictor:
         self.save_dir = get_save_dir(self.args)
         if self.args.conf is None:
             self.args.conf = 0.25  # default conf=0.25
+        if self.args.iou is None:
+            self.args.iou = self.default_iou
         self.done_warmup = False
         if self.args.show:
             self.args.show = check_imshow(warn=True)
@@ -206,8 +211,7 @@ class BasePredictor:
                 im = im.unsqueeze(1)
             im = (im.half() if self.model.fp16 else im.float()).div_(255)  # uint8 to fp16/32, 0 - 255 to 0.0 - 1.0
         else:
-            im = im.to(self.device)
-            im = im.half() if self.model.fp16 else im.float()  # already 0.0 - 1.0, no division
+            im = im.to(self.device, torch.float16 if self.model.fp16 else torch.float32)  # already 0-1, MPS no fp64
         return im
 
     def inference(self, im: torch.Tensor, *args, **kwargs):
@@ -271,7 +275,7 @@ class BasePredictor:
         else:
             return list(self.stream_inference(source, model, *args, **kwargs))  # merge list of Results into one
 
-    def predict_cli(self, source=None, model=None):
+    def predict_cli(self, source=None, model=None, cfg=None):
         """Run prediction for the Command Line Interface (CLI).
 
         This function is designed to run predictions using the CLI. It sets up the source and model, then processes the
@@ -282,12 +286,13 @@ class BasePredictor:
             source (str | Path | list[str] | list[Path] | list[np.ndarray] | np.ndarray | torch.Tensor, optional):
                 Source for inference.
             model (str | Path | torch.nn.Module, optional): Model for inference.
+            cfg (SimpleNamespace, optional): Arguments for this run, applied under the inference lock.
 
         Notes:
             Do not modify this function or remove the generator. The generator ensures that no outputs are
             accumulated in memory, which is critical for preventing memory issues during long-running predictions.
         """
-        gen = self.stream_inference(source, model)
+        gen = self.stream_inference(source, model, cfg=cfg)
         for _ in gen:  # sourcery skip: remove-empty-nested-block, noqa
             pass
 
@@ -349,7 +354,7 @@ class BasePredictor:
         return results
 
     @smart_inference_mode()
-    def stream_inference(self, source=None, model=None, *args, **kwargs):
+    def stream_inference(self, source=None, model=None, *args, cfg=None, **kwargs):
         """Stream inference on input source and save results to file.
 
         Args:
@@ -357,25 +362,31 @@ class BasePredictor:
                 Source for inference.
             model (str | Path | torch.nn.Module, optional): Model for inference.
             *args (Any): Additional arguments for the inference method.
+            cfg (SimpleNamespace, optional): Arguments for this run, applied under the inference lock.
             **kwargs (Any): Additional keyword arguments for the inference method.
 
         Yields:
             (ultralytics.engine.results.Results | torch.Tensor): Results objects, or embedding tensors when `embed` is
                 set.
         """
-        if self.args.verbose:
-            LOGGER.info("")
-
-        # Setup model
-        if self.model is None:
-            self.setup_model(model)
-        if not getattr(self.model, "base_model", True) and (
-            unsupported := [k for k in ("augment", "embed", "visualize") if getattr(self.args, k)]
-        ):
-            LOGGER.warning(f"{unsupported} not supported by this model (format='{self.model.format}'), ignoring.")
-            self.args.augment, self.args.embed, self.args.visualize = False, None, False
-
         with self._lock:  # for thread-safe inference
+            if cfg is not None:  # this call's args and save_dir, set under the lock so concurrent calls keep their own
+                keys = ("project", "name", "save_dir", "exist_ok")  # args that set save_dir
+                if any(getattr(cfg, k, None) != getattr(self.args, k, None) for k in keys):
+                    self.save_dir = get_save_dir(cfg)
+                self.args = cfg
+            if self.args.verbose:
+                LOGGER.info("")
+            if self.args.iou is None:  # Model.predict resets a reused predictor's args to the defaults
+                self.args.iou = self.default_iou
+            if self.model is None:
+                self.setup_model(model)
+            if not getattr(self.model, "base_model", True) and (
+                unsupported := [k for k in ("augment", "embed", "visualize") if getattr(self.args, k)]
+            ):
+                LOGGER.warning(f"{unsupported} not supported by this model (format='{self.model.format}'), ignoring.")
+                self.args.augment, self.args.embed, self.args.visualize = False, None, False
+
             if self.model.format == "pt" and self.model.end2end:
                 # Class filtering needs candidates before max_det truncation.
                 self.model.model.set_head_attr(max_det=max(self.args.max_det, 300), agnostic_nms=self.args.agnostic_nms)
@@ -468,6 +479,7 @@ class BasePredictor:
                                 k: (p.t - t) * 1e3 / n
                                 for k, p, t in zip(("preprocess", "inference", "postprocess"), profilers, start_times)
                             }
+                            self.results[i].colors = getattr(self.model, "colors", None)  # model class colors
                             if (
                                 self.args.verbose
                                 or self.args.save
@@ -505,14 +517,14 @@ class BasePredictor:
                         f"{(min(self.args.batch, seen), getattr(self.model, 'channels', 3), *im.shape[2:])}" % t
                     )
 
-        if self.args.show:
-            cv2.destroyAllWindows()  # close any open windows
+            if self.args.show:
+                cv2.destroyAllWindows()  # close any open windows
 
-        if self.args.save or self.args.save_txt or self.args.save_crop:
-            nl = len(list(self.save_dir.glob("labels/*.txt")))  # number of labels
-            s = f"\n{nl} label{'s' * (nl > 1)} saved to {self.save_dir / 'labels'}" if self.args.save_txt else ""
-            LOGGER.info(f"Results saved to {colorstr('bold', self.save_dir)}{s}")
-        self.run_callbacks("on_predict_end")
+            if self.args.save or self.args.save_txt or self.args.save_crop:
+                nl = len(list(self.save_dir.glob("labels/*.txt")))  # number of labels
+                s = f"\n{nl} label{'s' * (nl > 1)} saved to {self.save_dir / 'labels'}" if self.args.save_txt else ""
+                LOGGER.info(f"Results saved to {colorstr('bold', self.save_dir)}{s}")
+        self.run_callbacks("on_predict_end")  # outside the lock, so a callback can predict with this model
 
     @smart_inference_mode(False)
     def setup_model(self, model, verbose: bool = True):
@@ -525,7 +537,7 @@ class BasePredictor:
         model = deepcopy(model)
         self.model = AutoBackend(
             model=model or self.args.model,
-            device=select_device(self.args.device, verbose=verbose),
+            device=self.args.device,
             dnn=self.args.dnn,
             data=self.args.data,
             fp16=self.args.quantize == 16,
@@ -615,7 +627,7 @@ class BasePredictor:
         # Save videos and streams
         if self.dataset.mode in {"stream", "video"}:
             fps = self.dataset.fps[i] if self.source_type.stream else self.dataset.fps
-            fps = max(1, fps / self.args.vid_stride)  # skipped frames must not shorten the saved video
+            fps = fps / self.args.vid_stride if fps > 0 else 1  # preserve positive rates, including below 1 FPS
             frames_path = self.save_dir / f"{save_path.stem}_frames"  # save frames to a separate directory
             if save_path not in self.vid_writer:  # new video
                 if self.args.save_frames:
