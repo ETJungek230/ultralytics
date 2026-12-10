@@ -2519,7 +2519,8 @@ class A2C2f(nn.Module):
         """
         super().__init__()
         c_ = int(c2 * e)  # hidden channels
-        assert c_ % 32 == 0, "Dimension of ABlock must be a multiple of 32."
+        # assert c_ % 32 == 0, "Dimension of ABlock must be a multiple of 32."
+        c_ = math.ceil(c_ / 32) * 32
 
         self.cv1 = Conv(c1, c_, 1, 1)
         self.cv2 = Conv((1 + n) * c_, c2, 1)

@@ -175,3 +175,19 @@ class EMA(nn.Module):
         out = self.merge(torch.cat(scales, dim=1))
         gate = torch.sigmoid(self.gateway(x))
         return out * gate + x
+
+
+class E2A(nn.Module):
+    """Combine ECA channel attention with EMBA spatial attention for pose features."""
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.channel_conv = nn.Conv1d(1, 1, kernel_size=3, padding=1, bias=False)
+        self.spatial_conv = nn.Conv2d(1, 1, kernel_size=7, padding=3, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        channel = x.mean(dim=(-2, -1), keepdim=True).flatten(2).transpose(1, 2)
+        channel = self.channel_conv(channel).transpose(1, 2).unsqueeze(-1).sigmoid()
+        features = x * channel
+        spatial = self.spatial_conv(features.mean(dim=1, keepdim=True)).sigmoid()
+        return x + features * spatial

@@ -17,6 +17,7 @@ from ultralytics.utils.torch_utils import TORCH_1_11, fuse_conv_and_bn, interpol
 
 from .block import DFL, SAVPE, BNContrastiveHead, ContrastiveHead, Proto, Proto26, RealNVP, Residual, SwiGLUFFN
 from .conv import Conv, DWConv
+from .attention import CA, E2A, ECA, EMA, SE
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .tversky import TverskyProjection
 from .utils import bias_init_with_prob
@@ -858,6 +859,7 @@ class PoseCus(Pose26):
         ch: list[int] | tuple[int, ...] = (),
     ):
         super().__init__(nc, kpt_shape, reg_max, end2end, ch)
+        self.max_det = 30
         c3 = max(ch[0], min(self.nc, 100))
         self.cv3 = nn.ModuleList(
             nn.Sequential(
@@ -873,23 +875,31 @@ class PoseCus(Pose26):
 
 
 class _PoseAttnBlock(nn.Module):
-    """Lightweight channel and spatial attention for pose classification features."""
+    """Select an attention module for pose classification features."""
 
-    def __init__(self, channels: int):
+    _BLOCKS = {
+        "E2A": E2A,
+        "ECA": ECA,
+        "SE": SE,
+        "CA": CA,
+        "EMA": EMA,
+    }
+
+    def __init__(self, channels: int, block_name: str = "E2A"):
         super().__init__()
-        self.channel_conv = nn.Conv1d(1, 1, kernel_size=3, padding=1, bias=False)
-        self.spatial_conv = nn.Conv2d(1, 1, kernel_size=7, padding=3, bias=False)
+        try:
+            block = self._BLOCKS[block_name]
+        except KeyError as exc:
+            supported = ", ".join(self._BLOCKS)
+            raise ValueError(f"Unsupported attention block {block_name!r}. Choose from: {supported}.") from exc
+        self.block = block() if block is ECA else block(channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        channel = x.mean(dim=(-2, -1), keepdim=True).flatten(2).transpose(1, 2)
-        channel = self.channel_conv(channel).transpose(1, 2).unsqueeze(-1).sigmoid()
-        features = x * channel
-        spatial = self.spatial_conv(features.mean(dim=1, keepdim=True)).sigmoid()
-        return x + features * spatial
+        return self.block(x)
 
 
 class PoseAttn(Pose26):
-    """Pose26 head with transformer-based spatial context in each classification branch."""
+    """Pose26 head with configurable attention in each classification branch."""
 
     def __init__(
             self,
@@ -898,14 +908,16 @@ class PoseAttn(Pose26):
             reg_max: int = 16,
             end2end: bool = False,
             ch: list[int] | tuple[int, ...] = (),
+            block_name: str = "E2A",
     ):
         super().__init__(nc, kpt_shape, reg_max, end2end, ch)
+        self.max_det = 20
         c3 = max(ch[0], min(self.nc, 100))  # channels
         self.cv3 = nn.ModuleList(
             nn.Sequential(
                 nn.Sequential(DWConv(x, x, 3), Conv(x, c3, 1)),
                 nn.Sequential(DWConv(c3, c3, 3), Conv(c3, c3, 1)),
-                _PoseAttnBlock(c3),
+                _PoseAttnBlock(c3, block_name),
                 nn.Conv2d(c3, self.nc, 1),
             )
             for x in ch
